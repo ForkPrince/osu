@@ -1,0 +1,163 @@
+name: Sync upstream release
+
+on:
+  schedule:
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Preview the upstream check without pushing tags or building'
+        type: boolean
+        default: false
+      force:
+        description: 'Rebuild the release even if a complete release already exists'
+        type: boolean
+        default: false
+
+concurrency:
+  group: upstream-release-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    name: Resolve latest upstream release
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      tag: ${{ steps.sync.outputs.tag }}
+      sha: ${{ steps.sync.outputs.sha }}
+      release_needed: ${{ steps.sync.outputs.release_needed }}
+    steps:
+      - name: Check out automation branch
+        uses: actions/checkout@v6
+        with:
+          token: ${{ secrets.PAT_TOKEN }}
+          persist-credentials: true
+
+      - name: Sync upstream release and tag the patched commit
+        id: sync
+        env:
+          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+          FORCE_RELEASE: ${{ inputs.force || 'false' }}
+          UPSTREAM_REPO: ${{ vars.UPSTREAM_REPO || 'ppy/osu' }}
+          FORK_REPO: ${{ vars.FORK_REPO || 'ForkPrince/osu' }}
+          PATCH_FILE: ${{ vars.PATCH_FILE || 'patches/replay-render.patch' }}
+          MASTER_BRANCH: ${{ vars.MASTER_BRANCH || 'master' }}
+        run: bash scripts/sync-upstream-release.sh
+
+  build:
+    name: Build ${{ matrix.name }}
+    needs: sync
+    if: needs.sync.outputs.release_needed == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x64
+            os: windows-latest
+            rid: win-x64
+            archive: osu-render-windows-x64.zip
+          - name: Linux x64
+            os: ubuntu-latest
+            rid: linux-x64
+            archive: osu-render-linux-x64.tar.gz
+          - name: macOS Apple Silicon
+            os: macos-latest
+            rid: osx-arm64
+            archive: osu-render-macos-arm64.zip
+    steps:
+      - name: Check out patched release
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.sync.outputs.sha }}
+          token: ${{ secrets.PAT_TOKEN }}
+
+      - name: Install .NET 10.0.x
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Publish self-contained build
+        run: dotnet publish osu.Desktop/osu.Desktop.csproj -c Release -r ${{ matrix.rid }} --self-contained -o publish
+
+      - name: Archive (Windows)
+        if: runner.os == 'Windows'
+        run: Compress-Archive -Path publish/* -DestinationPath ${{ matrix.archive }}
+
+      - name: Archive (Linux)
+        if: runner.os == 'Linux'
+        run: tar -czf ${{ matrix.archive }} -C publish .
+
+      - name: Archive (macOS)
+        if: runner.os == 'macOS'
+        run: ditto -c -k --sequesterRsrc publish ${{ matrix.archive }}
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.archive }}
+          path: ${{ matrix.archive }}
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub release
+    needs: [sync, build]
+    if: needs.sync.outputs.release_needed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: List release assets
+        run: ls -la dist
+
+      - name: Create or update GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+          RELEASE_TAG: ${{ needs.sync.outputs.tag }}
+        run: |
+          set -euo pipefail
+
+          cat > "$RUNNER_TEMP/notes.md" <<'EOF'
+          See `docs/replay-rendering.md` for usage instructions.
+
+          Requirements:
+          * [FFmpeg](https://ffmpeg.org/download.html) installed and available in your PATH.
+          * A display with OpenGL support. On headless Linux, use `xvfb-run`.
+
+
+          Example:
+
+          ```
+          ./osu! --render --replay play.osr --beatmap map.osz --output render.mp4
+          ```
+          EOF
+
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$RELEASE_TAG" \
+              --notes-file "$RUNNER_TEMP/notes.md"
+            gh release upload "$RELEASE_TAG" dist/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --clobber
+          else
+            gh release create "$RELEASE_TAG" dist/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$RELEASE_TAG" \
+              --notes-file "$RUNNER_TEMP/notes.md" \
+              --verify-tag
+          fi

@@ -1,0 +1,1764 @@
+diff --git a/osu.Desktop/Program.cs b/osu.Desktop/Program.cs
+index 354f62adea..be1403da51 100644
+--- a/osu.Desktop/Program.cs
++++ b/osu.Desktop/Program.cs
+@@ -5,6 +5,7 @@ using System;
+ using System.IO;
+ using System.Runtime.Versioning;
+ using osu.Desktop.LegacyIpc;
++using osu.Desktop.Rendering;
+ using osu.Desktop.Windows;
+ using osu.Framework;
+ using osu.Framework.Development;
+@@ -74,6 +75,39 @@ namespace osu.Desktop
+             // Back up the cwd before DesktopGameHost changes it
+             string cwd = Environment.CurrentDirectory;
+ 
++            // Replay rendering (danser-go style). Handles --render / -record and --help.
++            if (ReplayRenderOptions.IsHelpRequest(args))
++            {
++                Console.WriteLine(ReplayRenderOptions.GetHelpText());
++                return;
++            }
++
++            if (ReplayRenderOptions.IsRenderIntent(args))
++            {
++                if (!ReplayRenderOptions.TryParse(args, cwd, out var renderOptions, out string? renderError) || renderOptions == null)
++                {
++                    Console.Error.WriteLine($"Error: {renderError}");
++                    Console.WriteLine();
++                    Console.WriteLine(ReplayRenderOptions.GetHelpText());
++                    Environment.ExitCode = 2;
++                    return;
++                }
++
++                var renderHostOptions = new HostOptions
++                {
++                    // Allow renders to run alongside / independent of a running game instance.
++                    IPCPipeName = null,
++                    FriendlyGameName = OsuGameBase.GAME_NAME,
++                };
++
++                using (DesktopGameHost host = Host.GetSuitableDesktopHost($"{base_game_name}-render", renderHostOptions))
++                {
++                    host.Run(new ReplayRenderGame(renderOptions));
++                }
++
++                return;
++            }
++
+             string gameName = base_game_name;
+             bool tournamentClient = false;
+ 
+diff --git a/osu.Desktop/Rendering/FfmpegVideoEncoder.cs b/osu.Desktop/Rendering/FfmpegVideoEncoder.cs
+new file mode 100644
+index 0000000000..2c9abbbcaf
+--- /dev/null
++++ b/osu.Desktop/Rendering/FfmpegVideoEncoder.cs
+@@ -0,0 +1,170 @@
++// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
++// See the LICENCE file in the repository root for full licence text.
++
++using System;
++using System.Diagnostics;
++using System.IO;
++using osu.Framework.Logging;
++
++namespace osu.Desktop.Rendering
++{
++    /// <summary>
++    /// Pipes raw RGBA frames to a system ffmpeg for H.264/H.265 encoding.
++    /// Input is rawvideo/rgba; audio (beatmap track) is muxed separately when provided.
++    /// </summary>
++    public sealed class FfmpegVideoEncoder : IDisposable
++    {
++        private readonly ReplayRenderOptions options;
++        private Process? ffmpeg;
++        private Stream? stdin;
++        private bool disposed;
++
++        public string ExecutablePath => options.FFmpegPath ?? "ffmpeg";
++
++        public FfmpegVideoEncoder(ReplayRenderOptions options)
++        {
++            this.options = options;
++        }
++
++        public static bool IsAvailable(ReplayRenderOptions? options = null)
++        {
++            string executable = options?.FFmpegPath ?? "ffmpeg";
++
++            try
++            {
++                using var p = Process.Start(new ProcessStartInfo
++                {
++                    FileName = executable,
++                    Arguments = "-version",
++                    RedirectStandardOutput = true,
++                    RedirectStandardError = true,
++                    UseShellExecute = false,
++                    CreateNoWindow = true,
++                });
++                if (p == null) return false;
++                p.WaitForExit(5000);
++                return p.ExitCode == 0;
++            }
++            catch
++            {
++                return false;
++            }
++        }
++
++        public void Start()
++        {
++            string? outDir = Path.GetDirectoryName(options.OutputPath);
++            if (!string.IsNullOrEmpty(outDir))
++                Directory.CreateDirectory(outDir);
++
++            // raw RGBA stdin -> video encode. Audio is muxed in a second pass once all gameplay samples are known.
++            bool isGif = options.Encoder.EndsWith("gif", StringComparison.OrdinalIgnoreCase);
++            string fps = options.Fps.ToString(System.Globalization.CultureInfo.InvariantCulture);
++            string videoInput = $"-f rawvideo -vcodec rawvideo -pix_fmt rgba -s {options.Width}x{options.Height} -r {fps} -i -";
++
++            // --quality switches from a fixed bitrate to a constant-quality encode.
++            string videoCodec;
++
++            if (options.Quality.HasValue && !isGif)
++                videoCodec = options.Encoder.StartsWith("libvpx", StringComparison.OrdinalIgnoreCase)
++                    ? $"-c:v {options.Encoder} -crf {options.Quality.Value} -b:v 0"
++                    : $"-c:v {options.Encoder} -crf {options.Quality.Value} -preset medium";
++            else
++                videoCodec = $"-c:v {options.Encoder} -b:v {options.VideoBitrate}";
++
++            string pixelFormat = isGif ? string.Empty : $" -pix_fmt {options.PixelFormat}";
++            string extra = string.IsNullOrWhiteSpace(options.FFmpegExtraArgs) ? string.Empty : $" {options.FFmpegExtraArgs}";
++
++            string args =
++                $"-y {videoInput} -map 0:v {videoCodec}{pixelFormat} -r {fps} -an{extra} \"{options.OutputPath}\"";
++
++            Logger.Log($"Starting ffmpeg: {ExecutablePath} {args}", LoggingTarget.Runtime, LogLevel.Debug);
++
++            ffmpeg = new Process
++            {
++                StartInfo = new ProcessStartInfo
++                {
++                    FileName = ExecutablePath,
++                    Arguments = args,
++                    UseShellExecute = false,
++                    CreateNoWindow = true,
++                    RedirectStandardInput = true,
++                    RedirectStandardOutput = true,
++                    RedirectStandardError = true,
++                }
++            };
++
++            ffmpeg.ErrorDataReceived += (_, e) =>
++            {
++                if (!string.IsNullOrEmpty(e.Data))
++                    Logger.Log($"[ffmpeg] {e.Data}", LoggingTarget.Runtime, LogLevel.Debug);
++            };
++
++            if (!ffmpeg.Start())
++                throw new InvalidOperationException("Failed to start ffmpeg process.");
++
++            stdin = ffmpeg.StandardInput.BaseStream;
++            ffmpeg.BeginErrorReadLine();
++        }
++
++        public void WriteFrame(ReadOnlySpan<byte> rgba)
++        {
++            if (stdin == null)
++                throw new InvalidOperationException("Encoder not started.");
++
++            // Synchronous write keeps A/V order deterministic; frames are large (~8MB @1080p) but pipe buffers handle it.
++            stdin.Write(rgba);
++        }
++
++        public int Finish()
++        {
++            try
++            {
++                try
++                {
++                    stdin?.Flush();
++                    stdin?.Close();
++                }
++                catch (Exception ex)
++                {
++                    // ffmpeg likely exited early (e.g. finished before the video did, or crashed).
++                    // Continue so we can still surface its exit code/stderr below.
++                    Logger.Log($"Video pipe closed unexpectedly: {ex.Message}", LoggingTarget.Runtime, LogLevel.Error);
++                }
++
++                try { stdin?.Dispose(); } catch { }
++                stdin = null;
++
++                if (ffmpeg == null) return 1;
++
++                if (!ffmpeg.WaitForExit(120000))
++                {
++                    try { ffmpeg.Kill(true); } catch { }
++                    Logger.Log("ffmpeg timed out waiting for exit.", LoggingTarget.Runtime, LogLevel.Error);
++                    return 1;
++                }
++
++                if (ffmpeg.ExitCode != 0)
++                    Logger.Log($"ffmpeg exited with code {ffmpeg.ExitCode}.", LoggingTarget.Runtime, LogLevel.Error);
++
++                return ffmpeg.ExitCode;
++            }
++            finally
++            {
++                Dispose();
++            }
++        }
++
++        public void Dispose()
++        {
++            if (disposed) return;
++            disposed = true;
++
++            try { stdin?.Dispose(); } catch { }
++            try { ffmpeg?.Dispose(); } catch { }
++
++            stdin = null;
++            ffmpeg = null;
++        }
++    }
++}
+diff --git a/osu.Desktop/Rendering/GameplayAudioMixer.cs b/osu.Desktop/Rendering/GameplayAudioMixer.cs
+new file mode 100644
+index 0000000000..5c55a20702
+--- /dev/null
++++ b/osu.Desktop/Rendering/GameplayAudioMixer.cs
+@@ -0,0 +1,239 @@
++// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
++// See the LICENCE file in the repository root for full licence text.
++
++using System;
++using System.Collections.Generic;
++using System.Diagnostics;
++using System.IO;
++using System.Text;
++using osu.Framework.IO.Stores;
++using osu.Framework.Logging;
++using osu.Game.Audio;
++
++namespace osu.Desktop.Rendering
++{
++    /// <summary>
++    /// A single gameplay sample playback, captured while stepping the replay.
++    /// </summary>
++    public readonly struct GameplaySampleEvent
++    {
++        public readonly double Time;
++        public readonly ISampleInfo[] Samples;
++
++        public GameplaySampleEvent(double time, ISampleInfo[] samples)
++        {
++            Time = time;
++            Samples = samples;
++        }
++    }
++
++    /// <summary>
++    /// Offline mixer which combines the beatmap's music track with gameplay hitsounds
++    /// (and any other gameplay sample triggered during playback) at their exact gameplay times.
++    /// </summary>
++    /// <remarks>
++    /// The renderer captures frames by seeking, so the game's own audio output cannot be recorded directly
++    /// (sample playback is suppressed while the gameplay clock is paused, and there is no capture device).
++    /// Instead sample events are collected while seeking and mixed here.
++    /// </remarks>
++    public static class GameplayAudioMixer
++    {
++        private const int sample_rate = 44100;
++        private const int channels = 2;
++
++        private const float music_gain = 0.85f;
++
++        private static readonly string[] sample_extensions = { ".wav", ".mp3", ".ogg", ".m4a", ".flac" };
++
++        public static string? Mix(string? musicPath, IReadOnlyList<GameplaySampleEvent> events, IResourceStore<byte[]> resources, string ffmpegPath,
++                                double segmentStartMs, double segmentEndMs, out int mixedSampleCount)
++        {
++            mixedSampleCount = 0;
++
++            if (musicPath == null && events.Count == 0)
++                return null;
++
++            // decode music first (also gives us the target duration)
++            float[]? music = musicPath == null ? null : decodeToPcm(musicPath, ffmpegPath);
++            // music must be shifted into the exported segment as well.
++            int musicSkip = (int)(Math.Max(0, segmentStartMs) * sample_rate / 1000.0) * channels;
++            long musicLength = music == null ? 0 : Math.Max(0, music.Length - musicSkip);
++
++            // group events by resolved sample file so each file is only decoded once
++            var decodedCache = new Dictionary<string, float[]>(StringComparer.OrdinalIgnoreCase);
++            var timeline = new List<(int offset, float[] pcm, float gain)>();
++            long hitsoundEnd = 0;
++
++            foreach (var e in events)
++            {
++                // events are captured in gameplay time; shift them into the exported segment's timeline.
++                double localTime = e.Time - segmentStartMs;
++
++                if (localTime < -20 || localTime > segmentEndMs + 2000)
++                    continue;
++
++                foreach (var info in e.Samples)
++                {
++                    foreach (string lookup in info.LookupNames)
++                    {
++                        if (!decodedCache.TryGetValue(lookup, out float[]? pcm))
++                        {
++                            pcm = loadSample(lookup, resources, ffmpegPath);
++                            decodedCache[lookup] = pcm ?? Array.Empty<float>();
++                        }
++
++                        if (pcm == null || pcm.Length == 0)
++                            continue;
++
++                        float gain = Math.Clamp(info.Volume / 100f, 0f, 1f);
++                        int offset = (int)(Math.Max(0, localTime) * sample_rate / 1000.0) * channels;
++
++                        timeline.Add((offset, pcm, gain));
++                        hitsoundEnd = Math.Max(hitsoundEnd, offset + pcm.Length);
++                        break;
++                    }
++                }
++            }
++
++            long totalLength = Math.Max(musicLength, hitsoundEnd);
++
++            if (totalLength == 0)
++                return null;
++
++            float[] mix = new float[totalLength];
++
++            if (music != null)
++            {
++                float gain = music_gain;
++                int count = (int)Math.Min(musicLength, mix.Length);
++
++                for (int i = 0; i < count; i++)
++                    mix[i] += music[musicSkip + i] * gain;
++            }
++
++            foreach (var (offset, pcm, gain) in timeline)
++            {
++                int count = Math.Min(pcm.Length, mix.Length - offset);
++
++                for (int i = 0; i < count; i++)
++                    mix[offset + i] += pcm[i] * gain;
++            }
++
++            string outputPath = Path.Combine(Path.GetTempPath(), $"osu-render-audio-{Guid.NewGuid():N}.wav");
++            writeWav(outputPath, mix);
++
++            mixedSampleCount = timeline.Count;
++            Logger.Log($"Mixed gameplay audio: {timeline.Count} sample events, {(hitsoundEnd / (double)sample_rate / channels):0.0}s of hitsounds.", LoggingTarget.Runtime, LogLevel.Debug);
++
++            return outputPath;
++        }
++
++        private static float[]? loadSample(string lookup, IResourceStore<byte[]> resources, string ffmpegPath)
++        {
++            // lookup names look like "Gameplay/normal-hitnormal"
++            string relativePath = lookup.StartsWith("Gameplay/", StringComparison.OrdinalIgnoreCase) ? lookup : $"Gameplay/{lookup}";
++
++            foreach (string ext in sample_extensions)
++            {
++                string streamPath = $"Samples/{relativePath}{ext}";
++
++                try
++                {
++                    using Stream? stream = resources.GetStream(streamPath);
++
++                    if (stream == null)
++                        continue;
++
++                    string tempPath = Path.Combine(Path.GetTempPath(), $"osu-render-sample-{Guid.NewGuid():N}{ext}");
++                    using (var file = File.Create(tempPath))
++                        stream.CopyTo(file);
++
++                    try
++                    {
++                        return decodeToPcm(tempPath, ffmpegPath);
++                    }
++                    finally
++                    {
++                        try { File.Delete(tempPath); } catch { }
++                    }
++                }
++                catch (Exception e)
++                {
++                    Logger.Log($"Failed to load gameplay sample {streamPath}: {e.Message}", LoggingTarget.Runtime, LogLevel.Debug);
++                }
++            }
++
++            return null;
++        }
++
++        private static float[]? decodeToPcm(string inputPath, string ffmpegPath)
++        {
++            string rawPath = Path.Combine(Path.GetTempPath(), $"osu-render-pcm-{Guid.NewGuid():N}.raw");
++
++            try
++            {
++                var process = new Process
++                {
++                    StartInfo = new ProcessStartInfo
++                    {
++                        FileName = ffmpegPath,
++                        Arguments = $"-y -v error -i \"{inputPath}\" -f f32le -acodec pcm_f32le -ac {channels} -ar {sample_rate} \"{rawPath}\"",
++                        UseShellExecute = false,
++                        CreateNoWindow = true,
++                        RedirectStandardError = true,
++                    }
++                };
++
++                process.Start();
++                process.WaitForExit(30000);
++
++                if (process.ExitCode != 0 || !File.Exists(rawPath))
++                    return null;
++
++                byte[] bytes = File.ReadAllBytes(rawPath);
++
++                int count = bytes.Length / 4;
++                float[] result = new float[count];
++
++                for (int i = 0; i < count; i++)
++                    result[i] = BitConverter.ToSingle(bytes, i * 4);
++
++                return result;
++            }
++            catch (Exception e)
++            {
++                Logger.Log($"Failed to decode audio {inputPath}: {e.Message}", LoggingTarget.Runtime, LogLevel.Debug);
++                return null;
++            }
++            finally
++            {
++                try { File.Delete(rawPath); } catch { }
++            }
++        }
++
++        private static void writeWav(string path, float[] samples)
++        {
++            using var stream = File.Create(path);
++            using var writer = new BinaryWriter(stream, Encoding.ASCII);
++
++            int dataSize = samples.Length * 2;
++
++            writer.Write("RIFF"u8);
++            writer.Write(36 + dataSize);
++            writer.Write("WAVE"u8);
++            writer.Write("fmt "u8);
++            writer.Write(16);
++            writer.Write((short)1); // PCM
++            writer.Write((short)channels);
++            writer.Write(sample_rate);
++            writer.Write(sample_rate * channels * 2);
++            writer.Write((short)(channels * 2));
++            writer.Write((short)16);
++            writer.Write("data"u8);
++            writer.Write(dataSize);
++
++            foreach (float sample in samples)
++                writer.Write((short)(Math.Clamp(sample, -1f, 1f) * short.MaxValue));
++        }
++    }
++}
+\ No newline at end of file
+diff --git a/osu.Desktop/Rendering/ReplayRenderGame.cs b/osu.Desktop/Rendering/ReplayRenderGame.cs
+new file mode 100644
+index 0000000000..f51ee79346
+--- /dev/null
++++ b/osu.Desktop/Rendering/ReplayRenderGame.cs
+@@ -0,0 +1,775 @@
++// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
++// See the LICENCE file in the repository root for full licence text.
++
++using System;
++using System.Collections.Generic;
++using System.IO;
++using System.Linq;
++using System.Threading.Tasks;
++using osu.Framework.Allocation;
++using osu.Framework.Bindables;
++using osu.Framework.Configuration;
++using osu.Framework.Graphics.Containers;
++using osu.Framework.Logging;
++using osu.Framework.Screens;
++using osu.Framework.Threading;
++using osu.Game.Beatmaps;
++using osu.Game.Configuration;
++using osu.Game.Database;
++using osu.Game.Extensions;
++using osu.Game.Overlays;
++using osu.Game.Overlays.Notifications;
++using osu.Game.Scoring;
++using osu.Game.Screens.Play;
++using osu.Game.Skinning;
++using SixLabors.ImageSharp;
++using SixLabors.ImageSharp.PixelFormats;
++using Size = System.Drawing.Size;
++
++namespace osu.Desktop.Rendering
++{
++    /// <summary>
++    /// Headless-ish render game, danser-go style:
++    /// imports beatmap + skin + replay, plays via <see cref="ReplayPlayer"/>,
++    /// seeks frame-by-frame and pipes raw RGBA to ffmpeg.
++    /// </summary>
++    internal partial class ReplayRenderGame : OsuGameDesktop
++    {
++        private readonly ReplayRenderOptions options;
++
++        public ReplayRenderGame(ReplayRenderOptions options)
++            : base(Array.Empty<string>())
++        {
++            this.options = options;
++        }
++
++        protected override void LoadComplete()
++        {
++            base.LoadComplete();
++
++            Task.Run(async () =>
++            {
++                try
++                {
++                    await runRenderAsync().ConfigureAwait(false);
++                }
++                catch (Exception ex)
++                {
++                    Logger.Log($"Render failed: {ex}", LoggingTarget.Runtime, LogLevel.Error);
++                    Console.Error.WriteLine($"Render failed: {ex.Message}");
++                    finish(1);
++                }
++            });
++        }
++
++        private async Task runRenderAsync()
++        {
++            Logger.Log($"Render: replay={options.ReplayPath} beatmap={options.BeatmapPath} output={options.OutputPath} {options.Width}x{options.Height}@{options.Fps}",
++                LoggingTarget.Runtime, LogLevel.Debug);
++
++            if (!FfmpegVideoEncoder.IsAvailable(options))
++                throw new InvalidOperationException("ffmpeg was not found on PATH. Install ffmpeg or pass --ffmpeg-path.");
++
++            applyRenderConfig();
++
++            await runOnUpdateThreadAsync(() =>
++            {
++                // Never show import/result prompts or toasts in exports:
++                // rewire all archive manager notifications to no-ops and hide any
++                // notifications posted during base game load.
++                BeatmapManager.PostNotification = _ => { };
++                ScoreManager.PostNotification = _ => { };
++                SkinManager.PostNotification = _ => { };
++                BeatmapDownloader.PostNotification = _ => { };
++                ScoreDownloader.PostNotification = _ => { };
++                BeatmapManager.PresentImport = _ => { };
++                ScoreManager.PresentImport = _ => { };
++                SkinManager.PresentImport = _ => { };
++                Notifications.Hide();
++                return true;
++            }).ConfigureAwait(false);
++
++            // Give config + window a moment to settle.
++            await Task.Delay(1000).ConfigureAwait(false);
++
++            // Copy file inputs to temp: lazer importers delete source archives on success,
++            // and a render CLI must not consume the user's files (unlike in-game import).
++            string beatmapImportPath = copyToTemp(options.BeatmapPath);
++            string replayImportPath = copyToTemp(options.ReplayPath);
++            string? skinImportPath = !string.IsNullOrEmpty(options.SkinPath) && File.Exists(options.SkinPath)
++                ? copyToTemp(options.SkinPath!)
++                : options.SkinPath;
++
++            // 1. Beatmap first: replay import needs its MD5 hash.
++            Logger.Log($"Importing beatmap {options.BeatmapPath} ...", LoggingTarget.Runtime, LogLevel.Debug);
++            var beatmapSet = await BeatmapManager.Import(new ImportTask(beatmapImportPath)).ConfigureAwait(false);
++
++            if (beatmapSet == null)
++                throw new InvalidOperationException("Beatmap import failed (no result). Check the .osz file.");
++
++            // 2. Skin (.osk file or legacy folder).
++            Live<SkinInfo>? importedSkin = null;
++
++            if (!string.IsNullOrEmpty(skinImportPath))
++            {
++                Logger.Log($"Importing skin {options.SkinPath} ...", LoggingTarget.Runtime, LogLevel.Debug);
++                importedSkin = await SkinManager.Import(new ImportTask(skinImportPath!)).ConfigureAwait(false);
++
++                if (importedSkin != null)
++                {
++                    var skinToApply = importedSkin;
++                    await runOnUpdateThreadAsync(() =>
++                    {
++                        SkinManager.CurrentSkinInfo.Value = skinToApply;
++                        return true;
++                    }).ConfigureAwait(false);
++                }
++                else
++                    Logger.Log("Skin import returned no result; continuing with current skin.", LoggingTarget.Runtime, LogLevel.Debug);
++            }
++
++            // 3. Replay.
++            Logger.Log($"Importing replay {options.ReplayPath} ...", LoggingTarget.Runtime, LogLevel.Debug);
++            var importedScores = await ScoreManager.Import(new ProgressNotification(), new[] { new ImportTask(replayImportPath) }).ConfigureAwait(false);
++            var scoreInfoLive = importedScores.FirstOrDefault();
++
++            if (scoreInfoLive == null)
++                throw new InvalidOperationException("Replay import failed. Most likely the beatmap (.osz) does not match the replay's MD5 hash.");
++
++            // RealmLive<T>.Value requires the update thread for managed objects.
++            var detachedScoreInfo = await runOnUpdateThreadAsync(() => scoreInfoLive.Value.Detach()).ConfigureAwait(false);
++
++            var score = ScoreManager.GetScore(detachedScoreInfo);
++
++            if (score?.Replay == null || score.Replay.Frames.Count == 0)
++                throw new InvalidOperationException("Imported score has no replay frames.");
++
++            var beatmapInfo = score.ScoreInfo.BeatmapInfo ?? throw new InvalidOperationException("Replay has no beatmap info.");
++            string? audioPath = null;
++
++            if (options.IncludeAudio)
++            {
++                audioPath = tryResolveAudioPath(beatmapSet, beatmapInfo);
++
++                if (audioPath == null)
++                    Logger.Log("No audio track found in beatmap; rendering video-only.", LoggingTarget.Runtime, LogLevel.Debug);
++            }
++
++            var working = BeatmapManager.GetWorkingBeatmap(beatmapInfo);
++
++            var pushTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
++
++            // Set beatmap/ruleset and push the player via the game's menu flow,
++            // mirroring OsuGame.PresentScore: the global beatmap/ruleset bindables
++            // are leased to screens and can only be changed from a valid screen.
++            Schedule(() => PerformFromScreen(screen =>
++            {
++                try
++                {
++                    Ruleset.Value = score.ScoreInfo.Ruleset;
++                    Beatmap.Value = working;
++
++                    screen.Push(new ReplayPlayerLoader(score, new PlayerConfiguration
++                    {
++                        ShowResults = false,
++                        AllowPause = true,
++                        AllowRestart = false,
++                        AllowUserInteraction = false,
++                        ShowLeaderboard = options.ShowLeaderboard,
++                    }));
++
++                    pushTcs.TrySetResult(true);
++                }
++                catch (Exception ex)
++                {
++                    pushTcs.TrySetException(ex);
++                }
++            }));
++
++            await pushTcs.Task.ConfigureAwait(false);
++
++            ReplayPlayer? player = await waitForPlayerAsync(TimeSpan.FromSeconds(90)).ConfigureAwait(false);
++
++            if (player == null)
++                throw new InvalidOperationException("Timed out waiting for ReplayPlayer to load.");
++
++            bool loaded = await runOnUpdateThreadAsync(() => player.LoadedBeatmapSuccessfully).ConfigureAwait(false);
++
++            if (!loaded)
++                throw new InvalidOperationException("Beatmap failed to load inside player (no hitobjects).");
++
++            Schedule(player.PauseGameplay);
++            await Task.Delay(500).ConfigureAwait(false);
++
++            // Capture the gameplay samples the ruleset triggers (hitsounds, slider ticks, etc.) as they happen,
++            // so they can be mixed into the exported audio track afterwards.
++            var sampleEvents = new List<GameplaySampleEvent>();
++
++            await runOnUpdateThreadAsync(() =>
++            {
++                player.GameplayState.LastPlayedSamples.BindValueChanged(e =>
++                {
++                    if (e.NewValue == null || e.NewValue.Length == 0)
++                        return;
++
++                    sampleEvents.Add(new GameplaySampleEvent(player.GameplayTime, e.NewValue));
++                });
++
++                applyHudOverrides(player);
++
++                // The replay settings cog is never useful in exported footage.
++                player.ReplayOverlay.Settings.HideSettingsButton();
++
++                if (options.HideCursor)
++                    GlobalCursorDisplay.Alpha = 0;
++
++                return true;
++            }).ConfigureAwait(false);
++
++            double firstFrame = score.Replay.Frames.First().Time;
++            double lastFrame = score.Replay.Frames.Last().Time;
++
++            double lastObject;
++            try
++            {
++                lastObject = await runOnUpdateThreadAsync(() => player.GameplayState.Beatmap.GetLastObjectTime()).ConfigureAwait(false);
++            }
++            catch
++            {
++                lastObject = lastFrame;
++            }
++
++            double startTime = Math.Max(0, firstFrame - options.LeadInMs);
++
++            // A failed replay ends when the player failed, not when the song does
++            // (replay frames stop at the fail point; the map continues playing otherwise).
++            bool replayFailed = score.ScoreInfo.Rank == ScoreRank.F;
++
++            double endTime;
++            if (options.EndOnFail && replayFailed)
++            {
++                endTime = lastFrame + options.LeadOutMs;
++                Console.WriteLine("Replay failed the beatmap; ending render at fail point.");
++            }
++            else
++            {
++                endTime = Math.Max(lastFrame + options.LeadOutMs, lastObject + options.LeadOutMs);
++            }
++
++            // --start-at / --end-at / --max-duration trim the captured window.
++            if (options.StartAtSeconds.HasValue)
++                startTime = Math.Max(startTime, options.StartAtSeconds.Value * 1000);
++
++            if (options.EndAtSeconds.HasValue)
++                endTime = Math.Min(endTime, options.EndAtSeconds.Value * 1000);
++
++            if (options.MaxDurationSeconds.HasValue)
++                endTime = Math.Min(endTime, startTime + options.MaxDurationSeconds.Value * 1000);
++
++            double stepMs = 1000.0 / options.Fps;
++            int totalFrames = Math.Max(1, (int)Math.Ceiling((endTime - startTime) / stepMs));
++
++            Logger.Log($"Rendering {totalFrames} frames ({startTime:0}ms -> {endTime:0}ms @ {options.Fps}fps) ...", LoggingTarget.Runtime, LogLevel.Debug);
++
++            // Probe the real framebuffer size. The window doesn't always honour the
++            // requested size (e.g. clamped to desktop), and encoding at a different
++            // size than the screenshots would crop the footage. Always match reality.
++            using (var probe = await Host.TakeScreenshotAsync().ConfigureAwait(false))
++            {
++                if (probe == null || probe.Width < 64 || probe.Height < 64)
++                    throw new InvalidOperationException("Failed to capture frame (screenshot returned null).");
++
++                if (probe.Width != options.Width || probe.Height != options.Height)
++                {
++                    Logger.Log($"Requested {options.Width}x{options.Height} but framebuffer is {probe.Width}x{probe.Height}; "
++                               + "using framebuffer size to avoid cropping. Run with a matching display (or adjust --width/--height) for exact sizing.",
++                        LoggingTarget.Runtime, LogLevel.Debug);
++                    options.Width = probe.Width;
++                    options.Height = probe.Height;
++                }
++            }
++
++            // Video is encoded first; gameplay audio can only be mixed once all sample events are known,
++            // so audio is muxed in a second pass at the end.
++            // Warm up: jump to the segment start before capturing anything, so the seek transition
++            // and any notifications raised during it aren't baked into the first frame.
++            double lastSeekTime = await runOnUpdateThreadAsync(() => player.GameplayTime).ConfigureAwait(false);
++            await seekAndSettleAsync(player, startTime, lastSeekTime, sampleEvents).ConfigureAwait(false);
++            lastSeekTime = startTime;
++
++            await runOnUpdateThreadAsync(() =>
++            {
++                // Flush anything that could still be on screen (import toasts, log-forwarded
++                // error notifications, first-run notices). With the overlay activation disabled
++                // the overlay stops processing new posts for the remainder of the render.
++                ((Bindable<OverlayActivation>)OverlayActivationMode).Value = OverlayActivation.Disabled;
++                player.OverlayActivationMode.Value = OverlayActivation.Disabled;
++                Notifications.State.Value = Visibility.Hidden;
++                Notifications.Hide();
++                // Hiding the overlay routes new notifications to the toast tray, and "important" toasts
++                // live for 12s (default) which is long enough to land on the first captured frame.
++                // The renderer never wants notifications on screen, so hide the whole overlay itself.
++                Notifications.Alpha = 0;
++                return true;
++            }).ConfigureAwait(false);
++
++            var encoder = new FfmpegVideoEncoder(options);
++            encoder.Start();
++
++            byte[] pixelBuffer = new byte[options.Width * options.Height * 4];
++
++            try
++            {
++                for (int i = 0; i < totalFrames; i++)
++                {
++                    double time = startTime + i * stepMs;
++
++                    await seekAndSettleAsync(player, time, lastSeekTime, sampleEvents).ConfigureAwait(false);
++                    lastSeekTime = time;
++
++                    using (var image = await Host.TakeScreenshotAsync().ConfigureAwait(false))
++                    {
++                        if (image == null)
++                            throw new InvalidOperationException("Failed to capture frame (screenshot returned null).");
++
++                        copyToBuffer(image, pixelBuffer, options.Width, options.Height);
++                        encoder.WriteFrame(pixelBuffer);
++                    }
++
++                    if ((i + 1) % (int)Math.Max(1, options.Fps) == 0 || i + 1 == totalFrames)
++                    {
++                        Logger.Log($"Render progress: {i + 1}/{totalFrames} ({(i + 1) * 100.0 / totalFrames:0.0}%)", LoggingTarget.Runtime, LogLevel.Debug);
++                        Console.WriteLine($"Render progress: {i + 1}/{totalFrames} ({(i + 1) * 100.0 / totalFrames:0.0}%)");
++                    }
++                }
++            }
++            finally
++            {
++                int ffmpegExit = encoder.Finish();
++                if (ffmpegExit != 0)
++                    throw new InvalidOperationException($"ffmpeg exited with code {ffmpegExit}. Output may be incomplete.");
++            }
++
++            // Second pass: build the exported audio track and mux it into the video.
++            //
++            // The music has to be shifted into the exported segment window, so every case that isn't a
++            // full-length music-only render goes through the mixer (which handles both the shift and the
++            // optional gameplay samples).
++            if (options.IncludeAudio)
++            {
++                bool wantHitsounds = !options.NoHitsounds && sampleEvents.Count > 0;
++                bool requiresMixing = wantHitsounds || options.HitsoundsOnly || startTime > 0;
++
++                if (requiresMixing)
++                {
++                    string? mixedPath = GameplayAudioMixer.Mix(
++                        options.HitsoundsOnly ? null : audioPath,
++                        wantHitsounds ? sampleEvents : Array.Empty<GameplaySampleEvent>(),
++                        Resources,
++                        options.FFmpegPath ?? "ffmpeg",
++                        startTime,
++                        endTime,
++                        out int mixed);
++
++                    if (mixedPath != null)
++                    {
++                        if (mixed > 0)
++                            Console.WriteLine($"Mixed {mixed} gameplay sample events into the audio track.");
++
++                        muxAudio(options.OutputPath, mixedPath, options.FFmpegPath ?? "ffmpeg", options.AudioBitrate ?? "192k");
++
++                        if (Environment.GetEnvironmentVariable("OSU_RENDER_KEEP_AUDIO") != "1")
++                        {
++                            try { File.Delete(mixedPath); } catch { }
++                        }
++                    }
++                }
++                else if (audioPath != null)
++                {
++                    muxAudio(options.OutputPath, audioPath, options.FFmpegPath ?? "ffmpeg", options.AudioBitrate ?? "192k");
++                }
++            }
++
++            Logger.Log($"Render complete: {options.OutputPath}", LoggingTarget.Runtime, LogLevel.Debug);
++            Console.WriteLine($"Render complete: {options.OutputPath}");
++
++            if (!string.IsNullOrEmpty(audioPath) && audioPath.StartsWith(Path.GetTempPath(), StringComparison.Ordinal))
++            {
++                try { File.Delete(audioPath); } catch { }
++            }
++
++            finish(0);
++        }
++
++        private static void muxAudio(string videoPath, string audioPath, string ffmpegPath, string audioBitrate)
++        {
++            string tempVideo = Path.Combine(Path.GetTempPath(), $"osu-render-mux-{Guid.NewGuid():N}{Path.GetExtension(videoPath)}");
++
++            using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
++            {
++                FileName = ffmpegPath,
++                Arguments = $"-y -v error -i \"{videoPath}\" -i \"{audioPath}\" -map 0:v -map 1:a -c:v copy -c:a aac -b:a {audioBitrate} -shortest \"{tempVideo}\"",
++                UseShellExecute = false,
++                CreateNoWindow = true,
++                RedirectStandardError = true,
++            });
++
++            if (process == null)
++                throw new InvalidOperationException("Failed to start ffmpeg for audio muxing.");
++
++            process.WaitForExit(600000);
++
++            if (process.ExitCode != 0 || !File.Exists(tempVideo))
++                throw new InvalidOperationException($"Failed to mux audio into the rendered video (ffmpeg exit code {process.ExitCode}).");
++
++            File.Move(tempVideo, videoPath, true);
++        }
++
++        /// <summary>
++        /// Applies HUD element toggles which are not otherwise exposed via configuration.
++        /// </summary>
++        private void applyHudOverrides(ReplayPlayer player)
++        {
++            if (options.ShowProgressBar && options.ShowComboMeter)
++                return;
++
++            var field = typeof(Player).GetField("<HUDOverlay>k__BackingField", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
++            object? hud = field?.GetValue(player);
++
++            if (hud == null)
++                return;
++
++            hideMatching(hud);
++        }
++
++        private static void hideMatching(object? drawable)
++        {
++            if (drawable is osu.Framework.Graphics.Drawable d)
++            {
++                string name = d.GetType().Name;
++
++                if (name.Contains("SongProgress", StringComparison.Ordinal) || name.Contains("ComboCounter", StringComparison.Ordinal))
++                    d.Alpha = 0;
++            }
++
++            if (drawable is not osu.Framework.Graphics.Containers.CompositeDrawable)
++                return;
++
++            var childrenProperty = drawable!.GetType().GetProperty("InternalChildren",
++                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.FlattenHierarchy);
++
++            if (childrenProperty?.GetValue(drawable) is not System.Collections.IEnumerable children)
++                return;
++
++            foreach (object? child in children)
++                hideMatching(child);
++        }
++
++        private void applyRenderConfig()
++        {
++            try
++            {
++                var frameworkConfig = Dependencies.Get<FrameworkConfigManager>();
++                frameworkConfig.SetValue(FrameworkSetting.WindowMode, WindowMode.Windowed);
++                frameworkConfig.SetValue(FrameworkSetting.WindowedSize, new Size(options.Width, options.Height));
++                frameworkConfig.SetValue(FrameworkSetting.FrameSync, FrameSync.Unlimited);
++                frameworkConfig.SetValue(FrameworkSetting.ShowLogOverlay, false);
++            }
++            catch (Exception ex)
++            {
++                Logger.Log($"Failed to apply window config: {ex.Message}", LoggingTarget.Runtime, LogLevel.Debug);
++            }
++
++            try
++            {
++                LocalConfig.SetValue(OsuSetting.ShowStoryboard, options.ShowStoryboard);
++                LocalConfig.SetValue(OsuSetting.BeatmapSkins, true);
++                LocalConfig.SetValue(OsuSetting.BeatmapColours, true);
++                LocalConfig.SetValue(OsuSetting.BeatmapHitsounds, true);
++                LocalConfig.SetValue(OsuSetting.ShowFpsDisplay, false);
++                LocalConfig.SetValue(OsuSetting.HUDVisibilityMode, options.ShowHUD
++                    ? HUDVisibilityMode.Always
++                    : HUDVisibilityMode.Never);
++                LocalConfig.SetValue(OsuSetting.ShowFirstRunSetup, false);
++                LocalConfig.SetValue(OsuSetting.GameplayLeaderboard, options.ShowLeaderboard);
++                LocalConfig.SetValue(OsuSetting.KeyOverlay, options.ShowKeyOverlay);
++
++                if (options.CursorSize.HasValue)
++                    LocalConfig.SetValue(OsuSetting.GameplayCursorSize, options.CursorSize.Value);
++
++                if (options.BackgroundDim.HasValue)
++                    LocalConfig.SetValue(OsuSetting.DimLevel, options.BackgroundDim.Value);
++
++                if (options.BackgroundBlur.HasValue)
++                    LocalConfig.SetValue(OsuSetting.BlurLevel, options.BackgroundBlur.Value);
++            }
++            catch (Exception ex)
++            {
++                Logger.Log($"Failed to apply gameplay config: {ex.Message}", LoggingTarget.Runtime, LogLevel.Debug);
++            }
++        }
++
++        private async Task<ReplayPlayer?> waitForPlayerAsync(TimeSpan timeout)
++        {
++            var start = DateTime.UtcNow;
++
++            while (DateTime.UtcNow - start < timeout)
++            {
++                try
++                {
++                    var found = await runOnUpdateThreadAsync(() =>
++                        ScreenStack.CurrentScreen is ReplayPlayer rp && rp.IsLoaded ? rp : null).ConfigureAwait(false);
++
++                    if (found != null)
++                        return found;
++                }
++                catch
++                {
++                    // ScreenStack may not be ready yet.
++                }
++
++                await Task.Delay(500).ConfigureAwait(false);
++            }
++
++            return null;
++        }
++
++        private Task<T> runOnUpdateThreadAsync<T>(Func<T> func)
++        {
++            var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
++            Schedule(() =>
++            {
++                try
++                {
++                    tcs.SetResult(func());
++                }
++                catch (Exception ex)
++                {
++                    tcs.SetException(ex);
++                }
++            });
++            return tcs.Task;
++        }
++
++        private static string copyToTemp(string sourcePath)
++        {
++            string tempPath = Path.Combine(Path.GetTempPath(), $"osu-render-{Guid.NewGuid():N}-{Path.GetFileName(sourcePath)}");
++            File.Copy(sourcePath, tempPath);
++            return tempPath;
++        }
++
++        /// <summary>
++        /// Seeks the gameplay clock and waits for the seek to actually be applied before a frame is captured.
++        /// </summary>
++        /// <remarks>
++        /// Frame-stable seeks are applied over several frames (a large jump replays every frame in between), so
++        /// capturing immediately after scheduling a seek records stale/intermediate state — visible as the video
++        /// fast-forwarding at its start. The settle wait scales with how far the seek jumps.
++        /// </remarks>
++        private async Task seekAndSettleAsync(ReplayPlayer player, double targetTime, double previousTime, List<GameplaySampleEvent>? sampleEvents = null)
++        {
++            const double settle_tolerance = 100;
++
++            double jump = Math.Abs(targetTime - previousTime);
++
++            await runOnUpdateThreadAsync(() =>
++            {
++                player.Seek(targetTime);
++                return true;
++            }).ConfigureAwait(false);
++
++            if (!options.SettleSeeks)
++            {
++                await waitForDrawFramesAsync(3).ConfigureAwait(false);
++                dropSeekArtifacts(sampleEvents, jump);
++                return;
++            }
++
++            double currentTime = await runOnUpdateThreadAsync(() => player.GameplayTime).ConfigureAwait(false);
++
++            if (Math.Abs(currentTime - targetTime) > settle_tolerance)
++            {
++                var deadline = DateTime.UtcNow.AddSeconds(15);
++
++                while (DateTime.UtcNow < deadline)
++                {
++                    await Task.Delay(20).ConfigureAwait(false);
++
++                    currentTime = await runOnUpdateThreadAsync(() => player.GameplayTime).ConfigureAwait(false);
++
++                    if (Math.Abs(currentTime - targetTime) <= settle_tolerance)
++                        break;
++                }
++            }
++
++            // ~10ms per draw-thread tick. A jump of N ms replays N ms of gameplay, which needs
++            // time to be applied to the drawable ruleset, so scale the wait with the jump size.
++            int ticks = jump > 500
++                ? (int)Math.Clamp(10 + jump / 100, 10, 250)
++                : 5;
++
++            await waitForDrawFramesAsync(ticks).ConfigureAwait(false);
++
++            dropSeekArtifacts(sampleEvents, jump);
++        }
++
++        /// <summary>
++        /// Discards gameplay samples which were triggered while a large seek jump was being applied.
++        /// </summary>
++        /// <remarks>
++        /// Seeking replays every frame in between, so every hitsound between the old and the new time fires
++        /// in quick succession and would otherwise be stacked onto a single timestamp — audible as a burst of
++        /// hitsounds at the point the renderer jumped to. Those aren't real playback events, so they're dropped.
++        /// </remarks>
++        private static void dropSeekArtifacts(List<GameplaySampleEvent>? sampleEvents, double jump)
++        {
++            if (sampleEvents == null || jump <= 500)
++                return;
++
++            if (sampleEvents.Count > 0)
++                Console.WriteLine($"Discarded {sampleEvents.Count} hitsound events triggered by a {jump:0}ms seek.");
++
++            sampleEvents.Clear();
++        }
++
++        private Task waitForDrawFramesAsync(int frames)
++        {
++            var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
++            int seen = 0;
++            ScheduledDelegate? del = null;
++
++            del = Host.DrawThread.Scheduler.AddDelayed(() =>
++            {
++                if (++seen >= frames)
++                {
++                    tcs.TrySetResult(true);
++                    del?.Cancel();
++                }
++            }, 10, true);
++
++            return tcs.Task;
++        }
++
++        private static void copyToBuffer(Image<Rgba32> image, byte[] buffer, int expectedWidth, int expectedHeight)
++        {
++            // Screenshots should match the probed framebuffer size, but be defensive and clamp
++            // (padding any remainder with black) so a mismatch can never write out of bounds.
++            int w = Math.Min(image.Width, expectedWidth);
++            int h = Math.Min(image.Height, expectedHeight);
++
++            image.ProcessPixelRows(accessor =>
++            {
++                for (int y = 0; y < h; y++)
++                {
++                    var row = accessor.GetRowSpan(y);
++                    int rowLen = Math.Min(row.Length, w);
++
++                    for (int x = 0; x < rowLen; x++)
++                    {
++                        int dst = (y * expectedWidth + x) * 4;
++                        var px = row[x];
++                        buffer[dst] = px.R;
++                        buffer[dst + 1] = px.G;
++                        buffer[dst + 2] = px.B;
++                        buffer[dst + 3] = px.A;
++                    }
++
++                    // Pad remainder of row with black if screenshot is narrower than expected.
++                    for (int x = rowLen; x < expectedWidth; x++)
++                    {
++                        int dst = (y * expectedWidth + x) * 4;
++                        buffer[dst] = 0;
++                        buffer[dst + 1] = 0;
++                        buffer[dst + 2] = 0;
++                        buffer[dst + 3] = 255;
++                    }
++                }
++
++                // Pad remaining rows with black.
++                for (int y = h; y < expectedHeight; y++)
++                {
++                    for (int x = 0; x < expectedWidth; x++)
++                    {
++                        int dst = (y * expectedWidth + x) * 4;
++                        buffer[dst] = 0;
++                        buffer[dst + 1] = 0;
++                        buffer[dst + 2] = 0;
++                        buffer[dst + 3] = 255;
++                    }
++                }
++            });
++        }
++
++        private string? tryResolveAudioPath(Live<BeatmapSetInfo> beatmapSet, BeatmapInfo beatmapInfo)
++        {
++            try
++            {
++                var realm = Dependencies.Get<RealmAccess>();
++                var fileStore = new RealmFileStore(realm, Storage);
++
++                string? audioFilename = null;
++                string? storagePath = null;
++
++                string? trackFilename = beatmapInfo.Metadata.AudioFile;
++
++                if (string.IsNullOrEmpty(trackFilename))
++                {
++                    Logger.Log("Beatmap has no audio filename metadata; rendering video-only.", LoggingTarget.Runtime, LogLevel.Debug);
++                    return null;
++                }
++
++                beatmapSet.PerformRead(s =>
++                {
++                    foreach (var f in s.Files)
++                    {
++                        if (string.Equals(Path.GetFileName(f.Filename), Path.GetFileName(trackFilename), StringComparison.OrdinalIgnoreCase))
++                        {
++                            audioFilename = f.Filename;
++                            storagePath = f.File.GetStoragePath();
++                            break;
++                        }
++                    }
++                });
++
++                if (audioFilename == null || storagePath == null)
++                    return null;
++
++                string tempPath = Path.Combine(Path.GetTempPath(), $"osu-render-{Guid.NewGuid():N}-{Path.GetFileName(audioFilename)}");
++
++                using (var src = fileStore.Store.GetStream(storagePath))
++                {
++                    if (src == null) return null;
++                    using (var dst = File.Create(tempPath))
++                        src.CopyTo(dst);
++                }
++
++                return tempPath;
++            }
++            catch (Exception ex)
++            {
++                Logger.Log($"Failed to resolve audio track: {ex.Message}", LoggingTarget.Runtime, LogLevel.Debug);
++                return null;
++            }
++        }
++
++        private void finish(int code)
++        {
++            Environment.ExitCode = code;
++
++            Schedule(() =>
++            {
++                try
++                {
++                    Host.Exit();
++                }
++                catch
++                {
++                    Environment.Exit(code);
++                }
++
++                // Failsafe: ensure process terminates even if host exit is delayed.
++                Task.Delay(5000).ContinueWith(_ => Environment.Exit(code));
++            });
++        }
++    }
++}
+diff --git a/osu.Desktop/Rendering/ReplayRenderOptions.cs b/osu.Desktop/Rendering/ReplayRenderOptions.cs
+new file mode 100644
+index 0000000000..71c9717e87
+--- /dev/null
++++ b/osu.Desktop/Rendering/ReplayRenderOptions.cs
+@@ -0,0 +1,439 @@
++// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
++// See the LICENCE file in the repository root for full licence text.
++
++using System;
++using System.Collections.Generic;
++using System.IO;
++
++namespace osu.Desktop.Rendering
++{
++    /// <summary>
++    /// Options for headless replay rendering, danser-go style.
++    /// Supports both lazer-style (--replay, --beatmap, --skin, --output)
++    /// and danser-go-style (-replay/-r, -osu, -skinpath, -out, -record) flags.
++    /// </summary>
++    public class ReplayRenderOptions
++    {
++        public string ReplayPath { get; set; } = string.Empty;
++        public string BeatmapPath { get; set; } = string.Empty;
++        public string? SkinPath { get; set; }
++        public string OutputPath { get; set; } = string.Empty;
++
++        public int Width { get; set; } = 1920;
++        public int Height { get; set; } = 1080;
++        public double Fps { get; set; } = 60;
++
++        public string VideoBitrate { get; set; } = "8000k";
++        public string? AudioBitrate { get; set; } = "192k";
++        public string Encoder { get; set; } = "libx264";
++        public string PixelFormat { get; set; } = "yuv420p";
++        public string OutputFormat { get; set; } = "mp4";
++
++        public bool IncludeAudio { get; set; } = true;
++        public bool ShowStoryboard { get; set; } = true;
++        public bool ShowHUD { get; set; } = true;
++        public bool EndOnFail { get; set; }
++
++        /// <summary>
++        /// Whether to wait for a seek to be fully applied (visually) before capturing a frame.
++        /// Disable for faster renders on maps where the transition isn't visible.
++        /// </summary>
++        public bool SettleSeeks { get; set; } = true;
++
++        public int? Quality { get; set; }
++        public double? MaxDurationSeconds { get; set; }
++        public double? StartAtSeconds { get; set; }
++        public double? EndAtSeconds { get; set; }
++
++        public string? OutputDir { get; set; }
++        public bool AutoName { get; set; }
++        public bool Overwrite { get; set; } = true;
++
++        public string? FFmpegPath { get; set; }
++        public string? FFmpegExtraArgs { get; set; }
++
++        public bool NoHitsounds { get; set; }
++        public bool HitsoundsOnly { get; set; }
++
++        public bool ShowProgressBar { get; set; } = true;
++        public bool ShowComboMeter { get; set; } = true;
++        public bool ShowLeaderboard { get; set; } = true;
++        public bool ShowKeyOverlay { get; set; } = true;
++
++        public float? CursorSize { get; set; }
++        public float? CursorTrailMs { get; set; }
++        public bool HideCursor { get; set; }
++
++        public float? BackgroundDim { get; set; }
++        public float? BackgroundBlur { get; set; }
++
++        public string? StoragePath { get; set; }
++
++        /// <summary>
++        /// Extra lead-in/out in ms captured around first/last replay frame.
++        /// </summary>
++        public double LeadInMs { get; set; } = 2000;
++        public double LeadOutMs { get; set; } = 2000;
++
++        public static bool IsRenderIntent(string[] args) => hasAnyFlag(args, "--render", "-record", "--record");
++
++        public static bool IsHelpRequest(string[] args) => hasAnyFlag(args, "--help", "-h", "-help", "--render-help");
++
++        private static bool hasAnyFlag(string[] args, params string[] flags)
++        {
++            foreach (string arg in args)
++            {
++                foreach (string flag in flags)
++                {
++                    if (arg.Equals(flag, StringComparison.OrdinalIgnoreCase) || arg.StartsWith(flag + "=", StringComparison.OrdinalIgnoreCase))
++                        return true;
++                }
++            }
++
++            return false;
++        }
++
++        public static string GetHelpText()
++        {
++            return
++@"osu!lazer replay renderer (danser-go style)
++
++Usage:
++  osu! --render --replay <replay.osr> --beatmap <map.osz> [--skin <skin.osk|folder>] --output <out.mp4> [options]
++  osu! --render -replay=""replay.osr"" -osu=""map.osz"" -skinpath=""path/to/skin"" -record -out=""videos/output""
++
++Required:
++  --replay, -replay, -r <path.osr>      Replay file to render.
++  --beatmap, -osu, --osu <path.osz>     Beatmap package containing the replay's map.
++  --output, -out <path.mp4>             Output video file (extension defaults to .mp4).
++
++Optional:
++  --skin, -skinpath <path.osk|dir>      Skin to use (.osk file or legacy skin folder). Default: current user skin.
++  --width <int>                         Frame width. Default: 1920.
++  --height <int>                        Frame height. Default: 1080.
++  --fps <double>                        Output framerate. Default: 60.
++  --bitrate, --video-bitrate <str>      ffmpeg video bitrate (e.g. 8000k). Default: 8000k.
++  --encoder <str>                       ffmpeg video encoder (libx264, libx265, h264_nvenc, ...). Default: libx264.
++  --no-audio                            Don't mux beatmap audio track.
++  --no-storyboard                       Disable storyboard.
++  --no-hud                              Hide HUD (score, combo, leaderboard) for clean footage.
++  --no-progress-bar                     Hide the song progress bar.
++  --no-combo-meter                      Hide the combo counter.
++  --no-leaderboard                      Hide the gameplay leaderboard.
++  --no-key-overlay                      Hide the key overlay.
++  --end-on-fail                         If the replay failed the beatmap, stop at the fail instead of rendering to the end of the song.
++  --no-seek-settle                     Don't wait for seeks to be fully applied before capturing (faster, may show a fast-forward at the start).
++  --start-at <sec>                      Start of the exported segment, in seconds.
++  --end-at <sec>                        End of the exported segment, in seconds.
++  --max-duration <sec>                  Maximum exported length, in seconds.
++  --output-format <fmt>                 mp4 (default), mkv, webm or gif.
++  --quality <0-51>                      Constant-quality encode (overrides --bitrate). Lower is better quality.
++  --no-hitsounds                        Don't mix gameplay hitsounds into the exported audio.
++  --hitsounds-only                      Only export gameplay hitsounds (no music track).
++  --cursor-size <float>                 Gameplay cursor size multiplier.
++  --cursor-trail <ms>                   Cursor trail length (0 disables the trail).
++  --hide-cursor                         Don't render the cursor.
++  --bg-dim <0-1>                        Background dim level.
++  --bg-blur <0-20>                      Background blur level.
++  --output-dir <dir>                    Directory to write the output into.
++  --auto-name                           Generate the output filename from the replay and beatmap names.
++  --no-overwrite                        Fail instead of overwriting an existing output file.
++  --ffmpeg-path <path>                  Path to the ffmpeg binary.
++  --ffmpeg-extra-args ""<args>""        Extra arguments appended to the ffmpeg command.
++  --storage-path <dir>                  Directory used for the isolated render data (database, logs, imports).
++  --lead-in <ms>                        Capture padding before first frame. Default: 2000.
++  --lead-out <ms>                       Capture padding after last frame. Default: 2000.
++  --help, -h                            Show this help.
++
++Examples:
++  osu! --render --replay play.osr --beatmap map.osz --skin skin.osk --output render.mp4
++  osu! --render --replay play.osr --beatmap map.osz --skin ./my-skin-folder --output render.mp4 --width 1280 --height 720 --fps 60
++  ./osu! --render -replay=replay.osr -osu=map.osz -skinpath=./skins/myskin -record -out=/tmp/out
++
++Notes:
++  - Requires ffmpeg on PATH. Video is piped as raw RGBA to ffmpeg (libx264/yuv420p by default).
++  - Beatmap is imported first (replay lookup needs its MD5 hash), then skin, then replay.
++  - Input files are never modified or deleted; imports run on temp copies.
++  - Audio is the beatmap's track with gameplay samples (hitsounds, ticks) mixed in at their exact gameplay times.
++  - Use --hitsounds-only or --no-hitsounds to change what ends up in the audio track.
++";
++        }
++
++        private static readonly HashSet<string> value_flags = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
++        {
++            "replay", "r", "beatmap", "osu", "skin", "skinpath", "output", "out",
++            "width", "height", "fps", "bitrate", "video-bitrate", "encoder",
++            "pixel-format", "container", "lead-in", "lead-out", "audio-bitrate",
++            "output-format", "quality", "max-duration", "start-at", "end-at",
++            "output-dir", "ffmpeg-path", "ffmpeg-extra-args", "cursor-size", "cursor-trail",
++            "bg-dim", "bg-blur", "storage-path"
++        };
++
++        public static bool TryParse(string[] args, string cwd, out ReplayRenderOptions? options, out string? error)
++        {
++            options = new ReplayRenderOptions();
++            error = null;
++
++            var map = parseFlags(args);
++
++            string? get(params string[] keys)
++            {
++                foreach (string key in keys)
++                {
++                    if (map.TryGetValue(key, out string? value) && !string.IsNullOrEmpty(value))
++                        return value;
++                }
++
++                return null;
++            }
++
++            bool has(params string[] keys)
++            {
++                foreach (string key in keys)
++                {
++                    if (map.ContainsKey(key))
++                        return true;
++                }
++
++                return false;
++            }
++
++            string? replay = get("replay", "r");
++            string? beatmap = get("beatmap", "osu");
++            string? output = get("output", "out");
++
++            if (string.IsNullOrEmpty(replay))
++            {
++                error = "Missing replay file. Specify --replay <replay.osr> (danser-go: -replay=<replay.osr>).";
++                return false;
++            }
++
++            if (string.IsNullOrEmpty(beatmap))
++            {
++                error = "Missing beatmap file. Specify --beatmap <map.osz> (danser-go: -osu=<map.osz>).";
++                return false;
++            }
++
++            if (string.IsNullOrEmpty(output))
++            {
++                // danser-go -record without -out writes to videos/<auto>.mp4; require explicit output for determinism,
++                // but allow an auto-named file next to the replay when -record was passed.
++                if (has("record", "render"))
++                    output = Path.Combine(cwd, $"{Path.GetFileNameWithoutExtension(replay)}.mp4");
++                else
++                {
++                    error = "Missing output location. Specify --output <out.mp4> (danser-go: -out=<path>).";
++                    return false;
++                }
++            }
++
++            options.ReplayPath = Path.GetFullPath(replay!, cwd);
++            options.BeatmapPath = Path.GetFullPath(beatmap!, cwd);
++            options.OutputPath = Path.GetFullPath(output!, cwd);
++
++            string? skin = get("skin", "skinpath");
++            if (!string.IsNullOrEmpty(skin))
++                options.SkinPath = Path.GetFullPath(skin!, cwd);
++
++            if (!File.Exists(options.ReplayPath))
++            {
++                error = $"Replay file not found: {options.ReplayPath}";
++                return false;
++            }
++
++            if (!File.Exists(options.BeatmapPath))
++            {
++                error = $"Beatmap file not found: {options.BeatmapPath}";
++                return false;
++            }
++
++            if (!string.IsNullOrEmpty(options.SkinPath) && !File.Exists(options.SkinPath) && !Directory.Exists(options.SkinPath))
++            {
++                error = $"Skin path not found (expected .osk file or skin folder): {options.SkinPath}";
++                return false;
++            }
++
++            if (!tryParseInt("--width", get("width"), 320, 7680, out int? width, out error)) return false;
++            if (width.HasValue) options.Width = width.Value;
++
++            if (!tryParseInt("--height", get("height"), 240, 4320, out int? height, out error)) return false;
++            if (height.HasValue) options.Height = height.Value;
++
++            if (!tryParseDouble("--fps", get("fps"), 1, 240, "1..240", out double? fps, out error)) return false;
++            if (fps.HasValue) options.Fps = fps.Value;
++
++            string? bitrate = get("video-bitrate", "bitrate");
++            if (!string.IsNullOrEmpty(bitrate)) options.VideoBitrate = bitrate!;
++
++            string? encoder = get("encoder");
++            if (!string.IsNullOrEmpty(encoder)) options.Encoder = encoder!;
++
++            string? pixelFormat = get("pixel-format");
++            if (!string.IsNullOrEmpty(pixelFormat)) options.PixelFormat = pixelFormat!;
++
++            string? format = get("output-format", "container");
++            if (!string.IsNullOrEmpty(format))
++            {
++                options.OutputFormat = format.ToLowerInvariant().TrimStart('.');
++
++                switch (options.OutputFormat)
++                {
++                    case "webm":
++                        options.PixelFormat = "yuv420p";
++                        break;
++
++                    case "gif":
++                        options.PixelFormat = "rgb24";
++                        options.Encoder = "gif";
++                        break;
++                }
++            }
++
++            if (!tryParseInt("--quality", get("quality"), 0, 51, out int? quality, out error)) return false;
++            options.Quality = quality;
++
++            if (!tryParseDouble("--max-duration", get("max-duration"), double.Epsilon, double.MaxValue, "seconds > 0", out double? maxDuration, out error)) return false;
++            options.MaxDurationSeconds = maxDuration;
++
++            if (!tryParseDouble("--start-at", get("start-at"), 0, double.MaxValue, "seconds >= 0", out double? startAt, out error)) return false;
++            options.StartAtSeconds = startAt;
++
++            if (!tryParseDouble("--end-at", get("end-at"), double.Epsilon, double.MaxValue, "seconds > 0", out double? endAt, out error)) return false;
++            options.EndAtSeconds = endAt;
++
++            options.OutputDir = get("output-dir");
++            options.AutoName = has("auto-name", "autoname");
++            options.Overwrite = !has("no-overwrite");
++            options.FFmpegPath = get("ffmpeg-path");
++            options.FFmpegExtraArgs = get("ffmpeg-extra-args");
++
++            options.NoHitsounds = has("no-hitsounds", "hitsounds-off");
++            options.HitsoundsOnly = has("hitsounds-only", "hitsounds-only-mode");
++
++            options.ShowProgressBar = !has("no-progress-bar");
++            options.ShowComboMeter = !has("no-combo-meter");
++            options.ShowLeaderboard = !has("no-leaderboard");
++            options.ShowKeyOverlay = !has("no-key-overlay", "hide-key-overlay");
++
++            if (float.TryParse(get("cursor-size"), out float cursorSize) && cursorSize > 0)
++                options.CursorSize = cursorSize;
++
++            if (float.TryParse(get("cursor-trail"), out float cursorTrail) && cursorTrail >= 0)
++                options.CursorTrailMs = cursorTrail;
++
++            options.HideCursor = has("hide-cursor", "no-cursor");
++
++            if (float.TryParse(get("bg-dim"), out float bgDim) && bgDim >= 0 && bgDim <= 1)
++                options.BackgroundDim = bgDim;
++
++            if (float.TryParse(get("bg-blur"), out float bgBlur) && bgBlur >= 0 && bgBlur <= 20)
++                options.BackgroundBlur = bgBlur;
++
++            options.StoragePath = get("storage-path");
++
++            if (double.TryParse(get("lead-in"), out double leadIn)) options.LeadInMs = leadIn;
++            if (double.TryParse(get("lead-out"), out double leadOut)) options.LeadOutMs = leadOut;
++
++            options.IncludeAudio = !has("no-audio", "mute");
++            options.ShowStoryboard = !has("no-storyboard", "no-storyboards");
++            options.ShowHUD = !has("no-hud", "hide-hud");
++            options.EndOnFail = has("end-on-fail", "stop-on-fail");
++            options.SettleSeeks = !has("no-seek-settle", "no-settle-seeks");
++
++            // Ensure output has an extension; default to the container format.
++            if (string.IsNullOrEmpty(Path.GetExtension(options.OutputPath)))
++                options.OutputPath += $".{options.OutputFormat}";
++
++            if (options.AutoName)
++            {
++                string dir = !string.IsNullOrEmpty(options.OutputDir) ? Path.GetFullPath(options.OutputDir!, cwd) : cwd;
++                options.OutputPath = Path.Combine(dir, $"{Path.GetFileNameWithoutExtension(options.ReplayPath)} - {Path.GetFileNameWithoutExtension(options.BeatmapPath)}.{options.OutputFormat}");
++            }
++            else if (!string.IsNullOrEmpty(options.OutputDir))
++            {
++                options.OutputPath = Path.Combine(Path.GetFullPath(options.OutputDir!, cwd), Path.GetFileName(options.OutputPath));
++            }
++
++            if (!options.Overwrite && File.Exists(options.OutputPath))
++            {
++                error = $"Output file already exists (and --no-overwrite was passed): {options.OutputPath}";
++                return false;
++            }
++
++            return true;
++        }
++
++        private static Dictionary<string, string?> parseFlags(string[] args)
++        {
++            var map = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
++
++            for (int i = 0; i < args.Length; i++)
++            {
++                string arg = args[i];
++
++                if (!arg.StartsWith('-'))
++                    continue;
++
++                string trimmed = arg.TrimStart('-');
++                int eq = trimmed.IndexOf('=');
++                string key;
++                string? value;
++
++                if (eq >= 0)
++                {
++                    key = trimmed.Substring(0, eq).Trim();
++                    value = trimmed.Substring(eq + 1).Trim().Trim('"');
++                }
++                else
++                {
++                    key = trimmed.Trim();
++                    value = null;
++
++                    // support space-separated values for known value-taking flags.
++                    if (value_flags.Contains(key) && i + 1 < args.Length && !args[i + 1].StartsWith('-'))
++                        value = args[++i].Trim().Trim('"');
++                }
++
++                map[key] = value;
++            }
++
++            return map;
++        }
++
++        private static bool tryParseInt(string flag, string? value, int min, int max, out int? result, out string? error)
++        {
++            result = null;
++            error = null;
++
++            if (value == null)
++                return true;
++
++            if (!int.TryParse(value, out int parsed) || parsed < min || parsed > max)
++            {
++                error = $"Invalid {flag} value: {value} (expected {min}..{max}).";
++                return false;
++            }
++
++            result = parsed;
++            return true;
++        }
++
++        private static bool tryParseDouble(string flag, string? value, double min, double max, string range, out double? result, out string? error)
++        {
++            result = null;
++            error = null;
++
++            if (value == null)
++                return true;
++
++            if (!double.TryParse(value, out double parsed) || parsed < min || parsed > max)
++            {
++                error = $"Invalid {flag} value: {value} (expected {range}).";
++                return false;
++            }
++
++            result = parsed;
++            return true;
++        }
++    }
++}
+diff --git a/osu.Game/Screens/Play/HUD/ReplaySettingsOverlay.cs b/osu.Game/Screens/Play/HUD/ReplaySettingsOverlay.cs
+index 272bd599c7..ee68e340f3 100644
+--- a/osu.Game/Screens/Play/HUD/ReplaySettingsOverlay.cs
++++ b/osu.Game/Screens/Play/HUD/ReplaySettingsOverlay.cs
+@@ -133,5 +133,10 @@ namespace osu.Game.Screens.Play.HUD
+         }
+ 
+         public void AddAtStart(PlayerSettingsGroup drawable) => content.Insert(-1, drawable);
++
++        /// <summary>
++        /// Hides the settings toggle button. Used by the headless renderer to produce clean footage.
++        /// </summary>
++        public void HideSettingsButton() => button.Alpha = 0;
+     }
+ }
+diff --git a/osu.Game/Screens/Play/Player.cs b/osu.Game/Screens/Play/Player.cs
+index 77f4a6a3da..682f0010b0 100644
+--- a/osu.Game/Screens/Play/Player.cs
++++ b/osu.Game/Screens/Play/Player.cs
+@@ -737,6 +737,16 @@ namespace osu.Game.Screens.Play
+         /// <param name="time">The destination time to seek to.</param>
+         public void Seek(double time) => GameplayClockContainer.Seek(time);
+ 
++        /// <summary>
++        /// Current gameplay time, for offline rendering / tooling.
++        /// </summary>
++        public double GameplayTime => GameplayClockContainer.CurrentTime;
++
++        /// <summary>
++        /// Pause gameplay clock, for offline rendering / tooling.
++        /// </summary>
++        public void PauseGameplay() => GameplayClockContainer.Stop();
++
+         private ScheduledDelegate frameStablePlaybackResetDelegate;
+ 
+         /// <summary>
+diff --git a/osu.Game/Screens/Play/ReplayPlayer.cs b/osu.Game/Screens/Play/ReplayPlayer.cs
+index b2c4dc02a7..11c03e5800 100644
+--- a/osu.Game/Screens/Play/ReplayPlayer.cs
++++ b/osu.Game/Screens/Play/ReplayPlayer.cs
+@@ -78,7 +78,7 @@ namespace osu.Game.Screens.Play
+             : base(configuration)
+         {
+             this.createScore = createScore;
+-            Configuration.ShowLeaderboard = true;
++            Configuration.ShowLeaderboard = configuration?.ShowLeaderboard ?? true;
+         }
+ 
+         /// <summary>
+diff --git a/osu.Game/Screens/Play/ReplayPlayerLoader.cs b/osu.Game/Screens/Play/ReplayPlayerLoader.cs
+index fd3a07889d..65e14ff4b8 100644
+--- a/osu.Game/Screens/Play/ReplayPlayerLoader.cs
++++ b/osu.Game/Screens/Play/ReplayPlayerLoader.cs
+@@ -11,8 +11,8 @@ namespace osu.Game.Screens.Play
+     {
+         public readonly ScoreInfo Score;
+ 
+-        public ReplayPlayerLoader(Score score)
+-            : base(() => new ReplayPlayer(score))
++        public ReplayPlayerLoader(Score score, PlayerConfiguration? configuration = null)
++            : base(() => new ReplayPlayer(score, configuration))
+         {
+             if (score.Replay == null)
+                 throw new ArgumentException($"{nameof(score)} must have a non-null {nameof(score.Replay)}.", nameof(score));
